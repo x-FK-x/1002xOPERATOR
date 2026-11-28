@@ -30,7 +30,7 @@ MENU_ORDER=("check.sh" "list.sh" "add.sh" "block.sh" "delete.sh" "edit.sh" "poli
 # Build menu options
 MENU_OPTIONS=()
 for SCRIPT in "${MENU_ORDER[@]}"; do
-    MENU_OPTIONS+=("$SCRIPT" "${SCRIPTS[$SCRIPT]}")
+    sudo MENU_OPTIONS+=("$SCRIPT" "${SCRIPTS[$SCRIPT]}")
 done
 
 # Show Whiptail menu
