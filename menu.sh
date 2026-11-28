@@ -34,7 +34,7 @@ find /etc/1002xOPERATOR -type f -name "*.sh" -exec chmod +x {} \;
 if [[ -n "$CHOICE" ]]; then
     if [[ -x "$MENU_DIR/$CHOICE" ]]; then
         log "Entering $CHOICE..."
-        bash "$MENU_DIR/$CHOICE"
+        sudo bash "$MENU_DIR/$CHOICE"
     else
         log "Collection script $CHOICE not found or not executable."
         exit 1
