@@ -1,266 +1,494 @@
 #!/bin/bash
-# /etc/1002xOPERATOR/dns/firstrun.sh
-# Initial setup for dnsmasq DNS Server
-# Installs dnsmasq, configures interface/upstream/domain/cache
-# Optionally enables DNS-based adblocking (sinkhole) during setup
+set -uo pipefail
 
-BASE_DIR="/etc/1002xOPERATOR/dns"
-DNSMASQ_CONF="/etc/dnsmasq.conf"
-DNSMASQ_D="/etc/dnsmasq.d"
-LOCAL_HOSTS="$DNSMASQ_D/1002x-local-hosts.conf"
-CUSTOM_ZONES="$DNSMASQ_D/1002x-custom-zones.conf"
-ADBLOCK_CONF="$DNSMASQ_D/1002x-adblock.conf"
-ADBLOCK_DIR="$BASE_DIR/blocklists"
-WHITELIST_FILE="$BASE_DIR/whitelist.txt"
-SINKHOLE_IP="0.0.0.0"
+SYSCTL_DROPIN="/etc/sysctl.d/99-1002xoperator.conf"
+BACKUP_DIR=""
+LAN_IF=""
+ORIG_LAN_ADDRS=()
 
-# =========================
-# Logging
-# =========================
-log()   { echo "[INFO] $1"; }
-warn()  { echo "[WARN] $1"; }
-error() { echo "[ERROR] $1"; exit 1; }
+log()  { echo "[INFO] $1"; }
+warn() { echo "[WARN] $1"; }
 
-# =========================
-# Root check
-# =========================
-if [[ $EUID -ne 0 ]]; then
-    error "Please run this script as root."
-fi
-
-# =========================
-# Dependency check: dnsmasq
-# =========================
-if ! command -v dnsmasq &>/dev/null; then
-    whiptail --yesno "dnsmasq is not installed. Install it now?" 8 50
-    if [[ $? -eq 0 ]]; then
-        apt-get update -y || error "apt update failed"
-        apt-get install -y dnsmasq || error "dnsmasq install failed"
-        log "dnsmasq installed."
-    else
-        error "dnsmasq is required. Aborting."
-    fi
-fi
-
-# =========================
-# Backup existing config
-# =========================
-if [[ -f "$DNSMASQ_CONF" ]]; then
-    cp "$DNSMASQ_CONF" "${DNSMASQ_CONF}.bak.$(date +%Y%m%d_%H%M%S)"
-    log "Backed up existing dnsmasq.conf"
-fi
-
-# =========================
-# Detect LAN interface
-# =========================
-LAN_IF=$(grep -E '^INTERFACESv4=' /etc/default/isc-dhcp-server 2>/dev/null | cut -d'"' -f2)
-if [[ -z "$LAN_IF" ]]; then
-    mapfile -t IFACES < <(ip -o link show | awk -F': ' '{print $2}' | grep -v '^lo$')
-    IFACE_MENU=()
-    for i in "${!IFACES[@]}"; do
-        IFACE_MENU+=("${IFACES[$i]}" "Interface $i")
+# Restores the live LAN address state captured before any changes were made
+restore_live_lan() {
+    [[ -n $LAN_IF ]] || return 0
+    (( ${#ORIG_LAN_ADDRS[@]} > 0 )) || return 0
+    ip -4 addr flush dev "$LAN_IF" 2>/dev/null || true
+    local a
+    for a in "${ORIG_LAN_ADDRS[@]}"; do
+        [[ -n $a ]] && ip addr add "$a" dev "$LAN_IF" 2>/dev/null || true
     done
-    LAN_IF=$(whiptail --title "Select Interface" \
-        --menu "Select the LAN interface for dnsmasq:" 15 55 8 \
-        "${IFACE_MENU[@]}" 3>&1 1>&2 2>&3) || error "No interface selected."
-fi
-log "Using interface: $LAN_IF"
-
-LAN_IP=$(ip -4 addr show dev "$LAN_IF" 2>/dev/null | awk '/inet/ {print $2}' | cut -d/ -f1 | head -n1)
-[[ -z "$LAN_IP" ]] && LAN_IP=$(hostname -I | awk '{print $1}')
-log "LAN IP: $LAN_IP"
-
-# =========================
-# Upstream DNS selection
-# =========================
-UPSTREAM=$(whiptail --title "Upstream DNS" \
-    --menu "Select upstream DNS servers:" 16 60 6 \
-    "cloudflare" "1.1.1.1 + 1.0.0.1" \
-    "google"     "8.8.8.8 + 8.8.4.4" \
-    "quad9"      "9.9.9.9 + 149.112.112.112 (security)" \
-    "opendns"    "208.67.222.222 + 208.67.220.220" \
-    "custom"     "Enter manually" \
-    "none"       "No upstream (local only)" \
-    3>&1 1>&2 2>&3) || error "No upstream selected."
-
-case "$UPSTREAM" in
-    cloudflare) DNS1="1.1.1.1";        DNS2="1.0.0.1" ;;
-    google)     DNS1="8.8.8.8";        DNS2="8.8.4.4" ;;
-    quad9)      DNS1="9.9.9.9";        DNS2="149.112.112.112" ;;
-    opendns)    DNS1="208.67.222.222"; DNS2="208.67.220.220" ;;
-    custom)
-        DNS1=$(whiptail --inputbox "Primary DNS server:" 8 50 3>&1 1>&2 2>&3) || error "Aborted."
-        DNS2=$(whiptail --inputbox "Secondary DNS server (leave empty for none):" 8 50 3>&1 1>&2 2>&3)
-        ;;
-    none) DNS1=""; DNS2="" ;;
-esac
-
-# =========================
-# Local domain
-# =========================
-LOCAL_DOMAIN=$(whiptail --inputbox "Local domain name (e.g. home.lan):" 8 55 "home.lan" \
-    3>&1 1>&2 2>&3) || LOCAL_DOMAIN="home.lan"
-LOCAL_DOMAIN="${LOCAL_DOMAIN//[^a-zA-Z0-9._-]/}"
-[[ -z "$LOCAL_DOMAIN" ]] && LOCAL_DOMAIN="home.lan"
-
-# =========================
-# Cache size
-# =========================
-CACHE_SIZE=$(whiptail --inputbox "DNS cache size (entries, 0 = disable):" 8 55 "1000" \
-    3>&1 1>&2 2>&3) || CACHE_SIZE="1000"
-[[ ! "$CACHE_SIZE" =~ ^[0-9]+$ ]] && CACHE_SIZE=1000
-
-# =========================
-# Adblock question
-# =========================
-SETUP_ADBLOCK=0
-ADBLOCK_PRESET="none"
-BLOCKED_COUNT=0
-
-whiptail --title "DNS Adblock" \
-    --yesno "Enable DNS-based adblocking?\n\nBlocks ads and trackers for ALL devices\nusing this DNS server by responding with\n$SINKHOLE_IP for blocked domains.\n\nYou can choose a blocklist in the next step." \
-    13 58
-if [[ $? -eq 0 ]]; then
-    SETUP_ADBLOCK=1
-
-    ADBLOCK_PRESET=$(whiptail --title "Adblock – Initial Blocklist" \
-        --menu "Select a blocklist to download now:" 18 68 6 \
-        "stevenblack"     "Steven Black Unified Hosts  (~130k domains)" \
-        "someonewhocares" "Dan Pollock hosts            (~15k domains)" \
-        "adaway"          "AdAway default hosts         (~400 entries)" \
-        "oisd-small"      "OISD Small                   (~50k domains)" \
-        "hagezi-light"    "HaGeZi Light                 (~200k domains)" \
-        "none"            "Skip – configure manually later via adblock.sh" \
-        3>&1 1>&2 2>&3) || ADBLOCK_PRESET="none"
-fi
-
-# =========================
-# Write dnsmasq.conf
-# =========================
-mkdir -p "$BASE_DIR" "$DNSMASQ_D" "$ADBLOCK_DIR"
-touch "$WHITELIST_FILE" 2>/dev/null
-
-cat > "$DNSMASQ_CONF" <<EOF
-# /etc/dnsmasq.conf
-# Managed by 1002xOPERATOR DNS
-# Generated: $(date)
-
-# === Interface ===
-interface=$LAN_IF
-bind-interfaces
-
-# === Upstream DNS ===
-$([ -n "$DNS1" ] && echo "server=$DNS1")
-$([ -n "$DNS2" ] && echo "server=$DNS2")
-
-# === Local domain ===
-local=/$LOCAL_DOMAIN/
-domain=$LOCAL_DOMAIN
-expand-hosts
-
-# === Cache ===
-cache-size=$CACHE_SIZE
-neg-ttl=60
-
-# === Security ===
-domain-needed
-bogus-priv
-no-resolv
-
-# === Includes ===
-conf-dir=$DNSMASQ_D,*.conf
-EOF
-
-echo "# 1002xOPERATOR – local host entries" > "$LOCAL_HOSTS"
-echo "# 1002xOPERATOR – custom zones and forwards" > "$CUSTOM_ZONES"
-log "dnsmasq.conf written."
-
-# =========================
-# Adblock: download + convert
-# =========================
-_convert_and_write_adblock() {
-    local src_file="$1"
-    local list_name="$2"
-
-    echo "# 1002xOPERATOR DNS Adblock – generated $(date)" > "$ADBLOCK_CONF"
-    echo "# Source: $list_name" >> "$ADBLOCK_CONF"
-    echo "" >> "$ADBLOCK_CONF"
-
-    grep -v '^#\|^!\|^$' "$src_file" | \
-    awk '{
-        if ($1 == "0.0.0.0" || $1 == "127.0.0.1") print $2
-        else if (NF == 1 && $0 ~ /^[a-zA-Z0-9._-]+$/) print $0
-    }' | \
-    grep -v '^localhost$\|^0\.0\.0\.0$\|^127\.' | \
-    sort -u | \
-    while IFS= read -r domain; do
-        echo "address=/$domain/$SINKHOLE_IP"
-    done >> "$ADBLOCK_CONF"
-
-    grep -c '^address=' "$ADBLOCK_CONF" 2>/dev/null || echo 0
+    warn "Restored original live IPv4 addresses on $LAN_IF."
 }
 
-if [[ "$SETUP_ADBLOCK" -eq 1 && "$ADBLOCK_PRESET" != "none" ]]; then
-    case "$ADBLOCK_PRESET" in
-        stevenblack)     BL_URL="https://raw.githubusercontent.com/StevenBlack/hosts/master/hosts" ;;
-        someonewhocares) BL_URL="https://someonewhocares.org/hosts/hosts" ;;
-        adaway)          BL_URL="https://adaway.org/hosts.txt" ;;
-        oisd-small)      BL_URL="https://small.oisd.nl/domainswild" ;;
-        hagezi-light)    BL_URL="https://raw.githubusercontent.com/hagezi/dns-blocklists/main/hosts/light.txt" ;;
-    esac
-
-    whiptail --infobox "Downloading $ADBLOCK_PRESET blocklist ..." 6 55
-
-    DL_TMP=$(mktemp)
-    if curl -fsSL --max-time 120 "$BL_URL" -o "$DL_TMP" 2>/dev/null \
-    || wget -qO "$DL_TMP" --timeout=120 "$BL_URL" 2>/dev/null; then
-        mv "$DL_TMP" "$ADBLOCK_DIR/${ADBLOCK_PRESET}.txt"
-        BLOCKED_COUNT=$(_convert_and_write_adblock "$ADBLOCK_DIR/${ADBLOCK_PRESET}.txt" "$ADBLOCK_PRESET")
-        log "Adblock built: $BLOCKED_COUNT entries blocked."
-    else
-        rm -f "$DL_TMP"
-        warn "Blocklist download failed. Adblock will be empty."
-        echo "# 1002xOPERATOR DNS Adblock – download failed" > "$ADBLOCK_CONF"
-        BLOCKED_COUNT=0
-    fi
-
-elif [[ "$SETUP_ADBLOCK" -eq 1 && "$ADBLOCK_PRESET" == "none" ]]; then
-    echo "# 1002xOPERATOR DNS Adblock – no list loaded yet" > "$ADBLOCK_CONF"
-    BLOCKED_COUNT=0
-fi
-
-# =========================
-# Enable & start service
-# =========================
-systemctl enable dnsmasq
-systemctl restart dnsmasq
-
-# =========================
-# Summary
-# =========================
-if systemctl is-active --quiet dnsmasq; then
-    log "dnsmasq is running."
-
-    if [[ "$SETUP_ADBLOCK" -eq 1 ]]; then
-        if [[ "$BLOCKED_COUNT" -gt 0 ]]; then
-            ADBLOCK_LINE="Adblock   : ENABLED  ($BLOCKED_COUNT domains blocked)"
-        else
-            ADBLOCK_LINE="Adblock   : ENABLED  (no list yet – run adblock.sh)"
+error() {
+    echo "[ERROR] $1" >&2
+    if [[ -n $BACKUP_DIR && -d $BACKUP_DIR ]]; then
+        warn "Restoring configuration files from $BACKUP_DIR"
+        [[ -f $BACKUP_DIR/interfaces ]] && cp "$BACKUP_DIR/interfaces" /etc/network/interfaces
+        [[ -f $BACKUP_DIR/dhcpd.conf ]] && cp "$BACKUP_DIR/dhcpd.conf" /etc/dhcp/dhcpd.conf
+        [[ -f $BACKUP_DIR/isc-dhcp-server ]] && cp "$BACKUP_DIR/isc-dhcp-server" /etc/default/isc-dhcp-server
+        if [[ -f $BACKUP_DIR/99-1002xoperator.conf.absent ]]; then
+            rm -f "$SYSCTL_DROPIN"
+        elif [[ -f $BACKUP_DIR/99-1002xoperator.conf ]]; then
+            cp "$BACKUP_DIR/99-1002xoperator.conf" "$SYSCTL_DROPIN"
         fi
-    else
-        ADBLOCK_LINE="Adblock   : disabled  (run adblock.sh to enable)"
+        restore_live_lan
+        warn "Firewall rules are not reverted automatically. Check with: iptables -t nat -S; iptables -S FORWARD"
     fi
+    exit 1
+}
 
-    whiptail --title "Setup Complete" --msgbox \
-"DNS Server setup complete!
+[[ $EUID -eq 0 ]] || { echo "[ERROR] Please run this script as root." >&2; exit 1; }
 
-Interface : $LAN_IF  ($LAN_IP)
-Domain    : $LOCAL_DOMAIN
-Upstream  : ${DNS1:-none}${DNS2:+ / $DNS2}
-Cache     : $CACHE_SIZE entries
-$ADBLOCK_LINE
-
-Point clients to $LAN_IP as their DNS server." 17 62
+BACKUP_DIR="/etc/1002xOPERATOR/backup/firstrun-$(date +%Y%m%d-%H%M%S)"
+mkdir -p "$BACKUP_DIR" || error "Cannot create backup directory $BACKUP_DIR"
+for f in /etc/network/interfaces /etc/dhcp/dhcpd.conf /etc/default/isc-dhcp-server /etc/sysctl.conf; do
+    [[ -f $f ]] && cp "$f" "$BACKUP_DIR/$(basename "$f")"
+done
+if [[ -f $SYSCTL_DROPIN ]]; then
+    cp "$SYSCTL_DROPIN" "$BACKUP_DIR/99-1002xoperator.conf"
 else
-    whiptail --msgbox "WARNING: dnsmasq failed to start.\nCheck: journalctl -u dnsmasq" 10 55
+    touch "$BACKUP_DIR/99-1002xoperator.conf.absent"
 fi
+log "Backup of current configuration: $BACKUP_DIR"
+
+valid_ipv4() {
+    local ip=$1 o
+    [[ $ip =~ ^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})$ ]] || return 1
+    for o in "${BASH_REMATCH[@]:1}"; do
+        (( 10#$o <= 255 )) || return 1
+    done
+    return 0
+}
+
+valid_dns_list() {
+    local ip
+    local -a ips
+    IFS=',' read -ra ips <<< "$1"
+    (( ${#ips[@]} > 0 )) || return 1
+    for ip in "${ips[@]}"; do
+        valid_ipv4 "$ip" || return 1
+    done
+    return 0
+}
+
+ip2int() {
+    local a b c d
+    IFS=. read -r a b c d <<< "$1"
+    echo $(( (a << 24) | (b << 16) | (c << 8) | d ))
+}
+
+int2ip() {
+    echo "$(( ($1 >> 24) & 255 )).$(( ($1 >> 16) & 255 )).$(( ($1 >> 8) & 255 )).$(( $1 & 255 ))"
+}
+
+iface_ipv4()    { ip -4 -o addr show dev "$1" scope global 2>/dev/null | awk '{print $4}' | head -n1; }
+gateway_for()   { ip -4 route show default dev "$1" 2>/dev/null | awk '{print $3; exit}'; }
+iface_is_wlan() { [[ $1 =~ ^wl ]]; }
+
+strip_iface_config() {
+    awk -v ifc="$1" '
+        BEGIN { mb = "# BEGIN 1002xOPERATOR LAN " ifc; me = "# END 1002xOPERATOR LAN " ifc }
+        $0 == mb                             { inmark = 1; next }
+        inmark                               { if ($0 == me) inmark = 0; next }
+        $0 == "# Configuration for " ifc     { next }
+        $0 ~ "^allow-hotplug[ \t]+" ifc "$"  { next }
+        $0 ~ "^auto[ \t]+" ifc "$"           { next }
+        $0 ~ "^iface[ \t]+" ifc "[ \t]"      { skip = 1; next }
+        skip && /^[ \t]/                     { next }
+        { skip = 0; print }
+    ' /etc/network/interfaces 2>/dev/null
+}
+
+# --- Required tools: install before any system change ---
+export DEBIAN_FRONTEND=noninteractive
+NEED_PKGS=()
+command -v nmcli                >/dev/null || NEED_PKGS+=(network-manager)
+command -v whiptail             >/dev/null || NEED_PKGS+=(whiptail)
+command -v dhcpd                >/dev/null || NEED_PKGS+=(isc-dhcp-server)
+command -v netfilter-persistent >/dev/null || NEED_PKGS+=(iptables-persistent)
+command -v dhclient             >/dev/null || NEED_PKGS+=(isc-dhcp-client)
+command -v ifup                 >/dev/null || NEED_PKGS+=(ifupdown)
+command -v iptables             >/dev/null || NEED_PKGS+=(iptables)
+command -v rfkill               >/dev/null || NEED_PKGS+=(rfkill)
+
+if (( ${#NEED_PKGS[@]} > 0 )); then
+    log "Installing missing packages: ${NEED_PKGS[*]}"
+    echo "iptables-persistent iptables-persistent/autosave_v4 boolean true" | debconf-set-selections
+    echo "iptables-persistent iptables-persistent/autosave_v6 boolean false" | debconf-set-selections
+    apt-get update -y || error "apt-get update failed"
+    apt-get install -y "${NEED_PKGS[@]}" || error "Package installation failed"
+fi
+
+for tool in ip iptables netfilter-persistent dhclient systemctl whiptail nmcli; do
+    command -v "$tool" >/dev/null || error "Required tool '$tool' is still missing after installation."
+done
+[[ -w /proc/sys/net/ipv4/ip_forward ]] || error "/proc/sys/net/ipv4/ip_forward is not writable."
+
+systemctl enable --now NetworkManager >/dev/null 2>&1 || error "Could not start NetworkManager"
+
+# --- Interface selection ---
+log "Detecting network interfaces..."
+mapfile -t INTERFACES < <(ip -o link show | awk -F': ' '{print $2}' | sed 's/@.*//' | grep -vx 'lo')
+(( ${#INTERFACES[@]} >= 2 )) || error "At least two network interfaces are required."
+
+echo "Available interfaces:"
+for i in "${!INTERFACES[@]}"; do
+    printf "  [%d] %s\n" "$i" "${INTERFACES[$i]}"
+done
+echo
+while true; do
+    read -rp "Select the LAN interface by number: " LAN_INDEX
+    if [[ $LAN_INDEX =~ ^[0-9]+$ ]] && (( LAN_INDEX < ${#INTERFACES[@]} )); then
+        break
+    fi
+    warn "Invalid selection."
+done
+LAN_IF="${INTERFACES[$LAN_INDEX]}"
+
+WAN_IFS=()
+for i in "${!INTERFACES[@]}"; do
+    (( i != LAN_INDEX )) && WAN_IFS+=("${INTERFACES[$i]}")
+done
+log "LAN interface: $LAN_IF"
+log "WAN interfaces: ${WAN_IFS[*]}"
+
+# Capture the live LAN addresses so a failed run can restore them
+mapfile -t ORIG_LAN_ADDRS < <(ip -4 -o addr show dev "$LAN_IF" scope global 2>/dev/null | awk '{print $4}')
+
+prepare_interface() {
+    local IF="$1" role="$2"
+    if iface_is_wlan "$IF"; then
+        nmcli radio wifi on >/dev/null 2>&1 || true
+        rfkill unblock wifi 2>/dev/null || true
+        if rfkill list wifi 2>/dev/null | grep -q "Hard blocked: yes"; then
+            if [[ $role == "LAN" ]]; then
+                error "WLAN interface $IF is hard-blocked (hardware switch or BIOS). Enable wireless and run again."
+            fi
+            warn "WAN WLAN $IF is hard-blocked and will be skipped for now."
+            return 0
+        fi
+    fi
+    ip link set "$IF" up 2>/dev/null || warn "Could not bring up $IF"
+}
+
+configure_wlan_client() {
+    local ssid hidden pw
+    local -a hidden_opt=()
+    warn "WAN WLAN $1 has no IPv4 address. Starting WLAN client setup."
+    local wlan_ans
+    read -rp "Configure WAN WLAN $1 now? [y/N]: " wlan_ans
+    if [[ ! $wlan_ans =~ ^[yY]$ ]]; then
+        log "Skipping WLAN client setup for $1."
+        return 1
+    fi
+    nmcli device wifi rescan ifname "$1" >/dev/null 2>&1 || true
+    nmcli -f SSID,SIGNAL,SECURITY device wifi list ifname "$1" 2>/dev/null || true
+    echo
+    read -rp "SSID for WAN WLAN $1: " ssid
+    [[ -n $ssid ]] || { warn "No SSID entered for $1."; return 1; }
+    read -rp "Is the SSID hidden? [y/N]: " hidden
+    [[ $hidden =~ ^[yY]$ ]] && hidden_opt=(hidden yes)
+    read -rsp "Password for '$ssid': " pw
+    echo
+    if ! nmcli device wifi connect "$ssid" password "$pw" "${hidden_opt[@]}" ifname "$1"; then
+        warn "Could not connect $1 to '$ssid'."
+        return 1
+    fi
+}
+
+SKIPPED_WAN=()
+is_skipped() {
+    local x
+    for x in "${SKIPPED_WAN[@]:-}"; do
+        [[ -n $x && $x == "$1" ]] && return 0
+    done
+    return 1
+}
+
+# Waits up to $2 seconds for a link (carrier) on interface $1
+wait_carrier() {
+    local i
+    for i in $(seq 1 "$2"); do
+        [[ $(cat "/sys/class/net/$1/carrier" 2>/dev/null) == "1" ]] && return 0
+        sleep 1
+    done
+    return 1
+}
+
+# Requests an address via dhclient (one attempt, 20 s timeout)
+request_dhcp() {
+    command -v dhclient >/dev/null || { warn "dhclient not available, cannot request an address for $1."; return 1; }
+    log "WAN $1 has no IPv4 address, requesting one via dhclient..."
+    dhclient -1 -timeout 20 "$1" >/dev/null 2>&1 || true
+    [[ -n $(iface_ipv4 "$1") ]]
+}
+
+# --- Step 1: prepare interfaces and WAN WLAN client setup ---
+prepare_interface "$LAN_IF" "LAN"
+for WAN in "${WAN_IFS[@]}"; do
+    prepare_interface "$WAN" "WAN"
+done
+
+for WAN in "${WAN_IFS[@]}"; do
+    iface_is_wlan "$WAN" || continue
+    if rfkill list wifi 2>/dev/null | grep -q "Hard blocked: yes"; then
+        warn "Skipping hard-blocked WAN WLAN $WAN"
+        SKIPPED_WAN+=("$WAN")
+        continue
+    fi
+    if [[ -z $(iface_ipv4 "$WAN") ]]; then
+        configure_wlan_client "$WAN" || SKIPPED_WAN+=("$WAN")
+    fi
+done
+
+# --- Step 2: WAN interfaces without an address get one via dhclient ---
+WAN_OK=()
+for WAN in "${WAN_IFS[@]}"; do
+    is_skipped "$WAN" && continue
+    if [[ -z $(iface_ipv4 "$WAN") ]]; then
+        if ! wait_carrier "$WAN" 5; then
+            warn "WAN interface $WAN has no link, skipping it."
+            continue
+        fi
+        request_dhcp "$WAN" || true
+    fi
+    if [[ -n $(iface_ipv4 "$WAN") ]]; then
+        log "WAN $WAN: address $(iface_ipv4 "$WAN")"
+        WAN_OK+=("$WAN")
+    else
+        warn "WAN interface $WAN has no IPv4 address, skipping it."
+    fi
+done
+(( ${#WAN_OK[@]} > 0 )) || error "No WAN interface has an IPv4 address."
+WAN_IFS=("${WAN_OK[@]}")
+log "Usable WAN interfaces: ${WAN_IFS[*]}"
+
+# --- Step 3: LAN addressing ---
+while true; do
+    SUBNET_INPUT=$(whiptail --title "LAN Subnet" --inputbox \
+        "Enter the subnet (e.g. 192.168.1.0/24 or 10.2.0.0/16). Allowed: /8 to /30" \
+        9 70 "192.168.1.0/24" 3>&1 1>&2 2>&3) || error "No subnet entered."
+    SUBNET_INPUT=${SUBNET_INPUT// /}
+    if [[ $SUBNET_INPUT =~ ^([0-9.]+)/([0-9]{1,2})$ ]]; then
+        SUB_BASE=${BASH_REMATCH[1]}
+        SUB_CIDR=$((10#${BASH_REMATCH[2]}))
+        if valid_ipv4 "$SUB_BASE" && (( SUB_CIDR >= 8 && SUB_CIDR <= 30 )); then
+            break
+        fi
+    fi
+    whiptail --msgbox "Invalid subnet: $SUBNET_INPUT" 8 60
+done
+
+MASK=$(( (0xFFFFFFFF << (32 - SUB_CIDR)) & 0xFFFFFFFF ))
+NET=$(( $(ip2int "$SUB_BASE") & MASK ))
+BCAST=$(( NET | (~MASK & 0xFFFFFFFF) ))
+LAN_SUBNET=$(int2ip "$NET")
+LAN_NETMASK=$(int2ip "$MASK")
+log "LAN subnet: $LAN_SUBNET/$SUB_CIDR (netmask $LAN_NETMASK)"
+
+while true; do
+    LAN_IP=$(whiptail --title "LAN IP Address" --inputbox \
+        "Enter the IP address for the LAN ($LAN_IF):" 8 60 "$(int2ip $((NET + 1)))" \
+        3>&1 1>&2 2>&3) || error "No LAN IP entered."
+    LAN_IP=${LAN_IP// /}
+    if valid_ipv4 "$LAN_IP"; then
+        LAN_INT=$(ip2int "$LAN_IP")
+        if (( (LAN_INT & MASK) == NET && LAN_INT != NET && LAN_INT != BCAST )); then
+            break
+        fi
+    fi
+    whiptail --msgbox "Invalid LAN IP for $LAN_SUBNET/$SUB_CIDR (not the network or broadcast address)." 8 70
+done
+
+DEF_START=$(( LAN_INT + 1 ))
+DEF_END=$(( LAN_INT + 50 ))
+(( DEF_END > BCAST - 1 )) && DEF_END=$(( BCAST - 1 ))
+
+while true; do
+    RANGE_INPUT=$(whiptail --title "DHCP Range" --inputbox \
+        "Enter the DHCP range START-END (must be inside $LAN_SUBNET/$SUB_CIDR and must not contain $LAN_IP):" \
+        9 70 "$(int2ip $DEF_START)-$(int2ip $DEF_END)" 3>&1 1>&2 2>&3) || error "No DHCP range entered."
+    RANGE_INPUT=${RANGE_INPUT// /}
+    if [[ $RANGE_INPUT =~ ^([0-9.]+)-([0-9.]+)$ ]]; then
+        RS=${BASH_REMATCH[1]}
+        RE=${BASH_REMATCH[2]}
+        if valid_ipv4 "$RS" && valid_ipv4 "$RE"; then
+            S=$(ip2int "$RS")
+            E=$(ip2int "$RE")
+            if (( (S & MASK) == NET && (E & MASK) == NET && S > NET && E < BCAST && S <= E )) \
+               && (( LAN_INT < S || LAN_INT > E )); then
+                break
+            fi
+        fi
+    fi
+    whiptail --msgbox "Invalid DHCP range. Both addresses must be inside $LAN_SUBNET/$SUB_CIDR, start must not exceed end, and the range must not contain $LAN_IP." 10 70
+done
+DHCP_START=$RS
+DHCP_END=$RE
+log "DHCP range: $DHCP_START - $DHCP_END"
+
+while true; do
+    DNS_SERVERS=$(whiptail --title "DNS Servers" --inputbox \
+        "Enter DNS servers, comma separated (e.g. 8.8.8.8,8.8.4.4):" 8 60 "8.8.8.8,8.8.4.4" \
+        3>&1 1>&2 2>&3) || error "No DNS servers entered."
+    DNS_SERVERS=${DNS_SERVERS// /}
+    valid_dns_list "$DNS_SERVERS" && break
+    whiptail --msgbox "Invalid DNS list. Use comma separated IPv4 addresses." 8 60
+done
+DNS_SERVERS=${DNS_SERVERS//,/, }
+
+# --- Step 4: apply LAN configuration ---
+configure_lan_ethernet() {
+    whiptail --title "Apply LAN configuration" --yesno \
+        "The LAN address $LAN_IP/$SUB_CIDR will be set on $LAN_IF now. Connections through $LAN_IF will drop briefly. Continue?" \
+        10 70 || error "Cancelled by user."
+
+    local tmp
+    tmp=$(mktemp) || error "Cannot create temporary file"
+    {
+        strip_iface_config "$LAN_IF"
+        cat <<EOF
+
+# BEGIN 1002xOPERATOR LAN $LAN_IF
+auto $LAN_IF
+iface $LAN_IF inet static
+    address $LAN_IP
+    netmask $LAN_NETMASK
+# END 1002xOPERATOR LAN $LAN_IF
+EOF
+    } > "$tmp"
+    cat "$tmp" > /etc/network/interfaces
+    rm -f "$tmp"
+    log "Saved LAN configuration to /etc/network/interfaces"
+
+    ip -4 addr flush dev "$LAN_IF"
+    ip addr add "$LAN_IP/$SUB_CIDR" dev "$LAN_IF" || error "Failed to set $LAN_IP on $LAN_IF"
+    ip link set "$LAN_IF" up
+    log "LAN interface $LAN_IF configured with $LAN_IP/$SUB_CIDR"
+}
+
+configure_lan_hotspot() {
+    local ssid pw con tmp
+    log "LAN interface $LAN_IF is WLAN. Creating access point via NetworkManager."
+    read -rp "SSID for LAN WLAN: " ssid
+    [[ -n $ssid ]] || error "SSID missing for LAN WLAN."
+    read -rsp "Password for LAN WLAN (8-63 characters): " pw
+    echo
+    (( ${#pw} >= 8 && ${#pw} <= 63 )) || error "WPA2 password must be 8 to 63 characters."
+
+    con="LAN-$ssid"
+    nmcli con delete "$con" >/dev/null 2>&1 || true
+    nmcli dev wifi hotspot ifname "$LAN_IF" con-name "$con" ssid "$ssid" password "$pw" \
+        || error "Failed to create the access point."
+
+    nmcli con modify "$con" ipv4.method manual ipv4.addresses "$LAN_IP/$SUB_CIDR" \
+        ipv4.never-default yes ipv6.method disabled \
+        || error "Failed to set the static address on the access point."
+    nmcli con down "$con" >/dev/null 2>&1 || true
+    nmcli con up "$con" || error "Failed to bring up the access point."
+
+    tmp=$(mktemp) || error "Cannot create temporary file"
+    strip_iface_config "$LAN_IF" > "$tmp"
+    cat "$tmp" > /etc/network/interfaces
+    rm -f "$tmp"
+    log "Access point '$ssid' is up on $LAN_IF with $LAN_IP/$SUB_CIDR"
+}
+
+if iface_is_wlan "$LAN_IF"; then
+    configure_lan_hotspot
+else
+    configure_lan_ethernet
+fi
+
+# --- Step 5: kernel settings (no sysctl binary needed) ---
+cat > "$SYSCTL_DROPIN" <<'EOF'
+net.ipv4.ip_forward=1
+net.ipv4.conf.all.rp_filter=0
+net.ipv4.conf.default.rp_filter=0
+EOF
+log "Wrote $SYSCTL_DROPIN (applied at boot)"
+
+echo 1 > /proc/sys/net/ipv4/ip_forward                || error "Failed to enable IP forwarding"
+echo 0 > /proc/sys/net/ipv4/conf/all/rp_filter        || error "Failed to set rp_filter (all)"
+echo 0 > /proc/sys/net/ipv4/conf/default/rp_filter    || error "Failed to set rp_filter (default)"
+log "IP forwarding and rp_filter settings applied"
+
+# --- Step 6: NAT and forwarding ---
+for WAN in "${WAN_IFS[@]}"; do
+    iptables -t nat -C POSTROUTING -o "$WAN" -j MASQUERADE 2>/dev/null \
+        || iptables -t nat -A POSTROUTING -o "$WAN" -j MASQUERADE \
+        || error "NAT rule for $WAN failed"
+    iptables -C FORWARD -i "$LAN_IF" -o "$WAN" -j ACCEPT 2>/dev/null \
+        || iptables -A FORWARD -i "$LAN_IF" -o "$WAN" -j ACCEPT \
+        || error "FORWARD rule LAN -> $WAN failed"
+    iptables -C FORWARD -i "$WAN" -o "$LAN_IF" -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT 2>/dev/null \
+        || iptables -A FORWARD -i "$WAN" -o "$LAN_IF" -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT \
+        || error "FORWARD rule $WAN -> LAN failed"
+    log "NAT and forwarding configured for $WAN"
+done
+netfilter-persistent save >/dev/null 2>&1 || error "Could not save firewall rules"
+
+# --- Step 7: DHCP server ---
+DHCPD_TMP=$(mktemp) || error "Cannot create temporary dhcpd config"
+cat > "$DHCPD_TMP" <<EOF
+authoritative;
+
+subnet $LAN_SUBNET netmask $LAN_NETMASK {
+    range $DHCP_START $DHCP_END;
+    option routers $LAN_IP;
+    option domain-name-servers $DNS_SERVERS;
+}
+EOF
+install -m 644 "$DHCPD_TMP" /etc/dhcp/dhcpd.conf
+rm -f "$DHCPD_TMP"
+log "Wrote /etc/dhcp/dhcpd.conf"
+
+DHCP_DEFAULTS=/etc/default/isc-dhcp-server
+if grep -q '^INTERFACESv4=' "$DHCP_DEFAULTS" 2>/dev/null; then
+    sed -i "s|^INTERFACESv4=.*|INTERFACESv4=\"$LAN_IF\"|" "$DHCP_DEFAULTS"
+else
+    echo "INTERFACESv4=\"$LAN_IF\"" >> "$DHCP_DEFAULTS"
+fi
+
+systemctl enable isc-dhcp-server >/dev/null 2>&1
+systemctl restart isc-dhcp-server || error "Failed to restart the DHCP server (see: journalctl -u isc-dhcp-server)"
+systemctl is-active --quiet isc-dhcp-server || error "DHCP server is not active after restart"
+log "DHCP server is active and serving $LAN_IF"
+
+# --- Summary ---
+echo
+log "=== Summary ==="
+echo "  LAN:     $LAN_IF  $LAN_IP/$SUB_CIDR"
+echo "  DHCP:    $DHCP_START - $DHCP_END"
+echo "  DNS:     $DNS_SERVERS"
+echo "  WAN:     ${WAN_IFS[*]}"
+echo "  Backup:  $BACKUP_DIR"
+log "Network configuration completed successfully."
+
+# =========================
+# Install and run check.sh (multi-WAN priority, failover, forwarding, UFW)
+# =========================
+CHECK_DST="/etc/1002xOPERATOR/dhcp/check.sh"
+CHECK_SRC="$(dirname "$(readlink -f "$0")")/check.sh"
+mkdir -p /etc/1002xOPERATOR/dhcp/settings || warn "Cannot create /etc/1002xOPERATOR/dhcp/settings"
+if [[ $CHECK_SRC -ef $CHECK_DST ]]; then
+    log "check.sh already in place at $CHECK_DST"
+elif [[ -f $CHECK_SRC ]]; then
+    install -m 755 "$CHECK_SRC" "$CHECK_DST" && log "Installed check.sh to $CHECK_DST" \
+        || warn "Could not install check.sh to $CHECK_DST"
+else
+    warn "check.sh not found next to firstrun.sh ($CHECK_SRC)."
+fi
+
+echo
+echo "=== Multi-WAN check ==="
+read -rp "Type YES to run the multi-WAN check now: " CONFIRM
+if [[ $CONFIRM == "YES" && -x $CHECK_DST ]]; then
+    bash "$CHECK_DST"
+else
+    log "Check skipped. Run it later with: sudo bash $CHECK_DST"
+fi
+
+exit 0
