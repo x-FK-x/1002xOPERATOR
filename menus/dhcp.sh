@@ -30,7 +30,7 @@ CHOICE=$(whiptail --title "1002xOPERATOR DHCP Scripts" \
 # Execute the selected script
 if [[ -n "$CHOICE" ]]; then
     log "Running $CHOICE..."
-    sudo bash "$BASE_DIR/$CHOICE"
+    bash "$BASE_DIR/$CHOICE"
 else
     log "No script selected. Exiting."
     exit 0
