@@ -28,7 +28,7 @@ CHOICE=$(whiptail --title "1002xOPERATOR Main Menu" \
     "${MENU_OPTIONS[@]}" 3>&1 1>&2 2>&3)
 
 # === Make all scripts executable recursively ===
-sudo find /etc/1002xOPERATOR -type f -name "*.sh" -exec chmod +x {} \;
+find /etc/1002xOPERATOR -type f -name "*.sh" -exec sudo chmod +x {} \;
 
 # === Execute the selected collection ===
 if [[ -n "$CHOICE" ]]; then
