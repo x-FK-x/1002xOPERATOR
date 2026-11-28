@@ -19,7 +19,7 @@ MENU_ORDER=("firstrun.sh" "check.sh" "dnssettings.sh" "reservations.sh" "1to1rou
 # Build menu options
 MENU_OPTIONS=()
 for SCRIPT in "${MENU_ORDER[@]}"; do
-    sudo MENU_OPTIONS+=("$SCRIPT" "${SCRIPTS[$SCRIPT]}")
+    MENU_OPTIONS+=("$SCRIPT" "${SCRIPTS[$SCRIPT]}")
 done
 
 # Show Whiptail menu
