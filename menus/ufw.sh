@@ -41,7 +41,7 @@ CHOICE=$(whiptail --title "1002xOPERATOR UFW Firewall" \
 # Execute the selected script
 if [[ -n "$CHOICE" ]]; then
     log "Running $CHOICE..."
-    "sudo $BASE_DIR/$CHOICE"
+    "$BASE_DIR/$CHOICE"
 else
     log "No script selected. Exiting."
     exit 0
