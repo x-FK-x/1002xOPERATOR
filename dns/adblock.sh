@@ -10,7 +10,8 @@ WHITELIST_FILE="/etc/1002xOPERATOR/dns/whitelist.txt"
 SINKHOLE_IP="0.0.0.0"
 
 grep -q "^filter-AAAA" /etc/dnsmasq.conf || echo "filter-AAAA" >> /etc/dnsmasq.conf
-grep -q "log-queries" /etc/dnsmasq.conf || echo "log-queries" >> /etc/dnsmasq.conf; grep -q "log-facility" /etc/dnsmasq.conf || echo "log-facility=/var/log/dnsmasq.log" >> /etc/dnsmasq.conf
+grep -q "^log-queries" /etc/dnsmasq.conf || echo "log-queries" >> /etc/dnsmasq.conf
+grep -q "^log-facility" /etc/dnsmasq.conf || echo "log-facility=/var/log/dnsmasq.log" >> /etc/dnsmasq.conf
 
 log()   { echo "[INFO] $1"; }
 warn()  { echo "[WARN] $1"; }
@@ -27,12 +28,23 @@ reload_dns() {
     systemctl reload dnsmasq 2>/dev/null || systemctl restart dnsmasq 2>/dev/null
 }
 
+# grep -c prints 0 itself when nothing matches, so no fallback echo is needed
 count_blocked() {
-    grep -c '^address=' "$ADBLOCK_CONF" 2>/dev/null || echo 0
+    local n
+    n=$(grep -c '^address=' "$ADBLOCK_CONF" 2>/dev/null)
+    echo "${n:-0}"
 }
 
 count_whitelist() {
-    grep -vc '^#\|^$' "$WHITELIST_FILE" 2>/dev/null || echo 0
+    local n
+    n=$(grep -vc '^#\|^$' "$WHITELIST_FILE" 2>/dev/null)
+    echo "${n:-0}"
+}
+
+count_raw() {
+    local n
+    n=$(grep -vc '^#\|^!\|^$' "$1" 2>/dev/null)
+    echo "${n:-0}"
 }
 
 is_adblock_enabled() {
@@ -117,8 +129,7 @@ show_status() {
     local list_info=""
     for f in "$ADBLOCK_DIR"/*.txt; do
         [[ -f "$f" ]] || continue
-        local n; n=$(grep -vc '^#\|^!\|^$' "$f" 2>/dev/null || echo 0)
-        list_info+="  $(basename "$f")  ($n raw entries)\n"
+        list_info+="  $(basename "$f")  ($(count_raw "$f") raw entries)\n"
     done
     [[ -z "$list_info" ]] && list_info="  (none downloaded)\n"
 
@@ -164,7 +175,7 @@ download_preset() {
     local tmpfile; tmpfile=$(mktemp)
     if curl -fsSL --max-time 120 "$url" -o "$tmpfile" 2>/dev/null \
     || wget -qO "$tmpfile" --timeout=120 "$url" 2>/dev/null; then
-        local raw; raw=$(grep -vc '^#\|^!\|^$' "$tmpfile" 2>/dev/null || echo 0)
+        local raw; raw=$(count_raw "$tmpfile")
         mv "$tmpfile" "$ADBLOCK_DIR/${choice}.txt"
         local total; total=$(rebuild_conf)
         whiptail --msgbox \
@@ -197,7 +208,7 @@ download_custom() {
     local tmpfile; tmpfile=$(mktemp)
     if curl -fsSL --max-time 60 "$url" -o "$tmpfile" 2>/dev/null \
     || wget -qO "$tmpfile" --timeout=60 "$url" 2>/dev/null; then
-        local raw; raw=$(grep -vc '^#\|^!\|^$' "$tmpfile" 2>/dev/null || echo 0)
+        local raw; raw=$(count_raw "$tmpfile")
         mv "$tmpfile" "$ADBLOCK_DIR/${name}.txt"
         local total; total=$(rebuild_conf)
         whiptail --msgbox \
@@ -218,8 +229,7 @@ manage_lists() {
         local menu_opts=()
         for f in "$ADBLOCK_DIR"/*.txt; do
             [[ -f "$f" ]] || continue
-            local n; n=$(grep -vc '^#\|^!\|^$' "$f" 2>/dev/null || echo 0)
-            menu_opts+=("$(basename "$f")" "$n raw entries")
+            menu_opts+=("$(basename "$f")" "$(count_raw "$f") raw entries")
         done
 
         if [[ ${#menu_opts[@]} -eq 0 ]]; then
@@ -435,6 +445,4 @@ while true; do
         update)    update_all ;;
         toggle)    toggle_adblock ;;
     esac
-    echo "[INFO] Restart dnsmasq service"
-    systemctl restart dnsmasq
 done
