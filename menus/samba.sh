@@ -40,12 +40,12 @@ CHOICE=$(whiptail \
 case "$CHOICE" in
 
 NEW)
-    "sudo $SAMBA/add.sh"
-    "sudo $SAMBA/reload.sh"
+    sudo "$SAMBA/add.sh"
+    sudo "$SAMBA/reload.sh"
     ;;
 
 RELOAD)
-    "sudo $SAMBA/reload.sh"
+    sudo "$SAMBA/reload.sh"
     whiptail --msgbox "Samba configuration reloaded and smbd restarted." 8 50
     ;;
 
@@ -64,8 +64,8 @@ EXIT)
     3>&1 1>&2 2>&3)
 
     case "$ACTION" in
-        EDIT) "sudo $SAMBA/edit.sh" "$CHOICE"; "sudo $SAMBA/reload.sh" ;;
-        DELETE) "sudo $SAMBA/delete.sh" "$CHOICE"; "sudo $SAMBA/reload.sh" ;;
+        EDIT)   sudo "$SAMBA/edit.sh" "$CHOICE";   sudo "$SAMBA/reload.sh" ;;
+        DELETE) sudo "$SAMBA/delete.sh" "$CHOICE"; sudo "$SAMBA/reload.sh" ;;
     esac
     ;;
 esac
