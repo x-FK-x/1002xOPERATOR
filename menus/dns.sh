@@ -27,7 +27,7 @@ MENU_ORDER=(
 
 MENU_OPTIONS=()
 for SCRIPT in "${MENU_ORDER[@]}"; do
-    MENU_OPTIONS+=("$SCRIPT" "${SCRIPTS[$SCRIPT]}")
+    sudo MENU_OPTIONS+=("$SCRIPT" "${SCRIPTS[$SCRIPT]}")
 done
 
 CHOICE=$(whiptail --title "1002xOPERATOR DNS Scripts" \
