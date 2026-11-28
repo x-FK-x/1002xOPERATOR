@@ -1,6 +1,4 @@
 #!/bin/bash
-# dhcp-scripts-menu.sh
-# Whiptail-Menü für 1002xOPERATOR DHCP Skripte (sinnvoll sortiert)
 
 BASE_DIR="/etc/1002xOPERATOR/dhcp"
 
@@ -16,13 +14,12 @@ SCRIPTS["1to1route.sh"]="Manage static routes and gateway failover"
 SCRIPTS["newbegin.sh"]="Reset or reinitialize DHCP Operator configuration"
 SCRIPTS["uninstall.sh"]="Remove all DHCP Operator components"
 
-# Menüoptionen in gewünschter Reihenfolge
 MENU_ORDER=("firstrun.sh" "check.sh" "dnssettings.sh" "reservations.sh" "1to1route.sh" "newbegin.sh" "uninstall.sh")
 
 # Build menu options
 MENU_OPTIONS=()
 for SCRIPT in "${MENU_ORDER[@]}"; do
-    MENU_OPTIONS+=("$SCRIPT" "${SCRIPTS[$SCRIPT]}")
+    sudo MENU_OPTIONS+=("$SCRIPT" "${SCRIPTS[$SCRIPT]}")
 done
 
 # Show Whiptail menu
