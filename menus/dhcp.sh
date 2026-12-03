@@ -8,7 +8,8 @@ log() { echo "[INFO] $1"; }
 declare -A SCRIPTS
 SCRIPTS["firstrun.sh"]="Initial setup script for DHCP Operator"
 SCRIPTS["check.sh"]="System and DHCP service checks"
-SCRIPTS["dnssettings.sh"]="Configure DNS server and domain"
+SCRIPTS["dnssettings.sh"]="Configure active dhcp leases"
+SCRIPTS["dhcpleases.sh"]="Show  server and domain"
 SCRIPTS["reservations.sh"]="Manage DHCP reservations (add/edit/show/delete)"
 SCRIPTS["1to1route.sh"]="Manage static routes and gateway failover"
 SCRIPTS["newbegin.sh"]="Reset or reinitialize DHCP Operator configuration"
