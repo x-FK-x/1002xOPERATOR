@@ -15,7 +15,7 @@ SCRIPTS["1to1route.sh"]="Manage static routes and gateway failover"
 SCRIPTS["newbegin.sh"]="Reset or reinitialize DHCP Operator configuration"
 SCRIPTS["uninstall.sh"]="Remove all DHCP Operator components"
 
-MENU_ORDER=("firstrun.sh" "check.sh" "dnssettings.sh" "reservations.sh" "1to1route.sh" "newbegin.sh" "uninstall.sh")
+MENU_ORDER=("firstrun.sh" "check.sh" "dnssettings.sh" "dhcpleases.sh" "reservations.sh" "1to1route.sh" "newbegin.sh" "uninstall.sh")
 
 # Build menu options
 MENU_OPTIONS=()
